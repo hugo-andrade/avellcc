@@ -1,6 +1,6 @@
 module github.com/hugo-andrade/avellcc
 
-go 1.26.1
+go 1.27.4
 
 require (
 	charm.land/bubbletea/v2 v2.0.2
