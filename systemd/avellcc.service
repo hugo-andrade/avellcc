@@ -1,7 +1,6 @@
 [Unit]
-Description=Reload avellcc keyboard and lightbar state
-After=multi-user.target systemd-udev-settle.service
-Wants=systemd-udev-settle.service
+Description=Reload avellcc keyboard, lightbar, and power profile state
+After=local-fs.target systemd-udevd.service
 
 [Service]
 Type=oneshot

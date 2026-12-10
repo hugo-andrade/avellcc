@@ -5,20 +5,89 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/hugo-andrade/avellcc/internal/lightbar"
 )
 
-func ConfigDir() string {
-	dir, err := os.UserConfigDir()
+const (
+	stateKeyKeyboard = "keyboard"
+	stateKeyLightbar = "lightbar"
+	stateKeyProfile  = "profile"
+)
+
+type userIdentity struct {
+	homeDir string
+	uid     int
+	gid     int
+}
+
+func resolveInvokingUser(
+	euid int,
+	getenv func(string) string,
+	lookupUser func(string) (*user.User, error),
+	lookupUID func(string) (*user.User, error),
+) (userIdentity, bool) {
+	if euid != 0 {
+		return userIdentity{}, false
+	}
+
+	var (
+		u   *user.User
+		err error
+	)
+	switch {
+	case strings.TrimSpace(getenv("SUDO_USER")) != "" && strings.TrimSpace(getenv("SUDO_USER")) != "root":
+		u, err = lookupUser(strings.TrimSpace(getenv("SUDO_USER")))
+	case strings.TrimSpace(getenv("PKEXEC_UID")) != "" && strings.TrimSpace(getenv("PKEXEC_UID")) != "0":
+		u, err = lookupUID(strings.TrimSpace(getenv("PKEXEC_UID")))
+	default:
+		return userIdentity{}, false
+	}
+
+	if err != nil || u == nil || u.HomeDir == "" {
+		return userIdentity{}, false
+	}
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil || uid == 0 {
+		return userIdentity{}, false
+	}
+	return userIdentity{homeDir: u.HomeDir, uid: uid, gid: gid}, true
+}
+
+func resolveConfigDir(
+	euid int,
+	getenv func(string) string,
+	userConfigDir func() (string, error),
+	lookupUser func(string) (*user.User, error),
+	lookupUID func(string) (*user.User, error),
+) string {
+	if ident, ok := resolveInvokingUser(euid, getenv, lookupUser, lookupUID); ok {
+		homeClean := filepath.Clean(ident.homeDir)
+		if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" {
+			xdgClean := filepath.Clean(xdg)
+			if strings.HasPrefix(xdgClean, homeClean+string(os.PathSeparator)) {
+				return filepath.Join(xdgClean, "avellcc")
+			}
+		}
+		return filepath.Join(homeClean, ".config", "avellcc")
+	}
+
+	dir, err := userConfigDir()
 	if err != nil {
-		dir = filepath.Join(os.Getenv("HOME"), ".config")
+		dir = filepath.Join(getenv("HOME"), ".config")
 	}
 	return filepath.Join(dir, "avellcc")
+}
+
+func ConfigDir() string {
+	return resolveConfigDir(os.Geteuid(), os.Getenv, os.UserConfigDir, user.Lookup, user.LookupId)
 }
 
 func StateFile() string {
@@ -190,15 +259,54 @@ func FormatHex(data []byte) string {
 
 // --- State persistence ---
 
-// StateBundle holds keyboard and lightbar state.
+// StateBundle holds keyboard, lightbar, and power profile state.
 type StateBundle struct {
 	Keyboard map[string]any `json:"keyboard,omitempty"`
 	Lightbar map[string]any `json:"lightbar,omitempty"`
+	Profile  string         `json:"profile,omitempty"`
 }
 
-// LoadState loads the raw state file.
+func statOwner(path string) (uid, gid int, ok bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, false
+	}
+	return int(st.Uid), int(st.Gid), true
+}
+
+func resolveTargetOwner(path, dir string) (uid, gid int, ok bool) {
+	if os.Geteuid() != 0 {
+		return 0, 0, false
+	}
+	// Preserve existing non-root file ownership.
+	if u, g, found := statOwner(path); found && u != 0 {
+		return u, g, true
+	}
+	// Prefer the invoking user when elevated via sudo or pkexec.
+	if ident, found := resolveInvokingUser(os.Geteuid(), os.Getenv, user.Lookup, user.LookupId); found {
+		return ident.uid, ident.gid, true
+	}
+	// Fall back to non-root owner of parent directories.
+	for _, candidate := range []string{dir, filepath.Dir(dir)} {
+		if u, g, found := statOwner(candidate); found && u != 0 {
+			return u, g, true
+		}
+	}
+	return 0, 0, false
+}
+
+// LoadState loads the raw state file from the default location.
 func LoadState() (map[string]any, error) {
-	data, err := os.ReadFile(StateFile())
+	return LoadStateFrom(StateFile())
+}
+
+// LoadStateFrom loads the raw state file from the given path.
+func LoadStateFrom(path string) (map[string]any, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -212,45 +320,85 @@ func LoadState() (map[string]any, error) {
 	return state, nil
 }
 
-// SaveState saves state to the config file.
+// SaveState saves state to the default config file.
 func SaveState(state map[string]any) error {
-	dir := ConfigDir()
+	return SaveStateTo(StateFile(), state)
+}
+
+// SaveStateTo saves state to the given file path, preserving non-root ownership when run as root.
+func SaveStateTo(path string, state map[string]any) error {
+	dir := filepath.Dir(path)
+	targetUID, targetGID, shouldChown := resolveTargetOwner(path, dir)
+
+	_, statErr := os.Stat(dir)
+	dirExisted := statErr == nil
+
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
+	if shouldChown && !dirExisted {
+		_ = os.Chown(dir, targetUID, targetGID)
+	}
+
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(StateFile(), data, 0644)
+	data = append(data, '\n')
+
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		return err
+	}
+	if shouldChown {
+		if err := os.Chown(path, targetUID, targetGID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// LoadStateBundle loads the state bundle with backward compatibility.
+// LoadStateBundle loads the default state bundle with backward compatibility.
 func LoadStateBundle() map[string]any {
-	raw, err := LoadState()
+	return LoadStateBundleFrom(StateFile())
+}
+
+// LoadStateBundleFrom loads a state bundle from the given path with backward compatibility.
+func LoadStateBundleFrom(path string) map[string]any {
+	raw, err := LoadStateFrom(path)
 	if err != nil || raw == nil {
 		return map[string]any{}
 	}
-	if _, ok := raw["keyboard"]; ok {
+	if _, ok := raw[stateKeyKeyboard]; ok {
 		return raw
 	}
-	if _, ok := raw["lightbar"]; ok {
+	if _, ok := raw[stateKeyLightbar]; ok {
+		return raw
+	}
+	if _, ok := raw[stateKeyProfile]; ok {
 		return raw
 	}
 	// Backward compat: keyboard-only schema
-	return map[string]any{"keyboard": raw}
+	return map[string]any{stateKeyKeyboard: raw}
 }
 
-// SaveStateBundle saves the bundle.
+// SaveStateBundle saves the bundle to the default state file.
 func SaveStateBundle(bundle map[string]any) error {
+	return SaveStateBundleTo(StateFile(), bundle)
+}
+
+// SaveStateBundleTo saves the bundle to the given state file path.
+func SaveStateBundleTo(path string, bundle map[string]any) error {
 	state := map[string]any{}
-	if kb, ok := bundle["keyboard"]; ok && kb != nil {
-		state["keyboard"] = kb
+	if kb, ok := bundle[stateKeyKeyboard]; ok && kb != nil {
+		state[stateKeyKeyboard] = kb
 	}
-	if lb, ok := bundle["lightbar"]; ok && lb != nil {
-		state["lightbar"] = lb
+	if lb, ok := bundle[stateKeyLightbar]; ok && lb != nil {
+		state[stateKeyLightbar] = lb
 	}
-	return SaveState(state)
+	if prof, ok := bundle[stateKeyProfile].(string); ok && prof != "" {
+		state[stateKeyProfile] = prof
+	}
+	return SaveStateTo(path, state)
 }
 
 // DefaultLightbarState returns the default lightbar state.
@@ -328,11 +476,27 @@ func GetString(m map[string]any, key string) (string, bool) {
 func SaveLightbarState(lightbarState map[string]any) error {
 	bundle := LoadStateBundle()
 	if lightbarState != nil {
-		bundle["lightbar"] = lightbarState
+		bundle[stateKeyLightbar] = lightbarState
 	} else {
-		delete(bundle, "lightbar")
+		delete(bundle, stateKeyLightbar)
 	}
 	return SaveStateBundle(bundle)
+}
+
+// SaveProfileState saves only the power profile portion to the default state file.
+func SaveProfileState(profileName string) error {
+	return SaveProfileStateTo(StateFile(), profileName)
+}
+
+// SaveProfileStateTo saves only the power profile portion to the given state file path.
+func SaveProfileStateTo(path, profileName string) error {
+	bundle := LoadStateBundleFrom(path)
+	if profileName != "" {
+		bundle[stateKeyProfile] = profileName
+	} else {
+		delete(bundle, stateKeyProfile)
+	}
+	return SaveStateBundleTo(path, bundle)
 }
 
 // LoadProfile loads a profile JSON file and applies it.

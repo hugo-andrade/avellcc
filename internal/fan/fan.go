@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/hugo-andrade/avellcc/internal/acpi"
 )
 
 // Backend represents the fan control backend.
@@ -49,7 +51,7 @@ func detectBackend() Backend {
 	if _, err := os.Stat("/dev/tuxedo_io"); err == nil {
 		return BackendTuxedoIO
 	}
-	if _, err := os.Stat("/proc/acpi/call"); err == nil {
+	if acpi.Available() {
 		return BackendACPICall
 	}
 	matches, _ := filepath.Glob("/sys/class/hwmon/hwmon*/fan*_input")
@@ -156,7 +158,7 @@ func (fc *FanController) SetFanSpeed(fanID, dutyPercent int) error {
 func (fc *FanController) SetAuto() error {
 	switch fc.backend {
 	case BackendACPICall:
-		_, err := acpiCall(0x69, 0x0F)
+		_, err := acpi.CallWMBB(0x69, 0x0F)
 		return err
 	default:
 		return fmt.Errorf("backend '%s' does not support fan control", fc.backend)
@@ -165,30 +167,10 @@ func (fc *FanController) SetAuto() error {
 
 // --- acpi_call backend ---
 
-func acpiCall(method, arg int) (int, error) {
-	cmd := fmt.Sprintf("\\_SB.WMI.WMBB 0x00 %#x %#x", method, arg)
-	if err := os.WriteFile("/proc/acpi/call", []byte(cmd), 0); err != nil {
-		return 0, fmt.Errorf("acpi_call write: %w", err)
-	}
-	data, err := os.ReadFile("/proc/acpi/call")
-	if err != nil {
-		return 0, fmt.Errorf("acpi_call read: %w", err)
-	}
-	result := strings.TrimRight(strings.TrimSpace(string(data)), "\x00")
-	if !strings.HasPrefix(result, "0x") {
-		return 0, nil
-	}
-	val, err := strconv.ParseInt(strings.TrimPrefix(result, "0x"), 16, 64)
-	if err != nil {
-		return 0, fmt.Errorf("acpi_call parse '%s': %w", result, err)
-	}
-	return int(val), nil
-}
-
 func (fc *FanController) acpiGetFans() FanStatus {
 	fans := FanStatus{}
 	for fanNum, cmd := range map[int]int{1: 0x63, 2: 0x64} {
-		raw, err := acpiCall(cmd, 0)
+		raw, err := acpi.CallWMBB(cmd, 0)
 		if err != nil {
 			continue
 		}
@@ -211,8 +193,8 @@ func (fc *FanController) acpiSetFan(fanID, duty int) error {
 	if fanID == 0 {
 		arg = (duty & 0xFF) | ((duty & 0xFF) << 8)
 	} else {
-		raw1, _ := acpiCall(0x63, 0)
-		raw2, _ := acpiCall(0x64, 0)
+		raw1, _ := acpi.CallWMBB(0x63, 0)
+		raw2, _ := acpi.CallWMBB(0x64, 0)
 		duty1 := raw1 & 0xFF
 		duty2 := raw2 & 0xFF
 		if duty1 == 0 {
@@ -229,7 +211,7 @@ func (fc *FanController) acpiSetFan(fanID, duty int) error {
 		}
 		arg = (duty1 & 0xFF) | ((duty2 & 0xFF) << 8)
 	}
-	_, err := acpiCall(0x68, arg)
+	_, err := acpi.CallWMBB(0x68, arg)
 	return err
 }
 

@@ -12,7 +12,7 @@ var version = "0.2.0"
 var rootCmd = &cobra.Command{
 	Use:   "avellcc",
 	Short: "Avell Storm 590X Control Center for Linux",
-	Long:  "Control keyboard RGB, lightbar, and fans on Avell/Clevo laptops.",
+	Long:  "Control keyboard RGB, lightbar, fans, and EC power profiles on Avell/Clevo laptops.",
 	CompletionOptions: cobra.CompletionOptions{
 		HiddenDefaultCmd: true,
 	},
