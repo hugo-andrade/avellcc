@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/hugo-andrade/avellcc/compare/v0.3.0...v0.3.1) (2026-12-10)
+
+
+### Features
+
+* add Clevo EC power profile command and streamline systemd reload ([95763b1](https://github.com/hugo-andrade/avellcc/commit/95763b12f189e8ec8d6c7b792c7ca0a23ce1bbb5))
+
 ## [0.3.0](https://github.com/hugo-andrade/avellcc/compare/v0.2.4...v0.3.0) (2026-04-07)
 
 
